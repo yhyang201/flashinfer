@@ -1324,8 +1324,11 @@ class TestMultiBTensor:
 
         def split(t, on_last_dim):
             return [
-                (t[..., offsets[i]:offsets[i + 1]] if on_last_dim
-                 else t[offsets[i]:offsets[i + 1]])
+                (
+                    t[..., offsets[i] : offsets[i + 1]]
+                    if on_last_dim
+                    else t[offsets[i] : offsets[i + 1]]
+                )
                 for i in range(num_b_tensors)
             ]
 

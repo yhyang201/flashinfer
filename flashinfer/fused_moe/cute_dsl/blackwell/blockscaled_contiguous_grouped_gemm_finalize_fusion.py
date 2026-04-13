@@ -894,10 +894,10 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
             tma_tensors_b.append(tensor_b_3)
             tma_atoms_sfb.append(atom_sfb_3)
             tma_tensors_sfb.append(tensor_sfb_3)
-        tma_atoms_b = tuple(tma_atoms_b)
-        tma_tensors_b = tuple(tma_tensors_b)
-        tma_atoms_sfb = tuple(tma_atoms_sfb)
-        tma_tensors_sfb = tuple(tma_tensors_sfb)
+        tma_atoms_b = tuple(tma_atoms_b)  # type: ignore[assignment]
+        tma_tensors_b = tuple(tma_tensors_b)  # type: ignore[assignment]
+        tma_atoms_sfb = tuple(tma_atoms_sfb)  # type: ignore[assignment]
+        tma_tensors_sfb = tuple(tma_tensors_sfb)  # type: ignore[assignment]
 
         # Handle alpha tuple (convert to tuple if single tensor)
         alpha_tuple = alpha if isinstance(alpha, tuple) else (alpha,)
@@ -2388,44 +2388,49 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
                 expert_idx = mma_tile_coord_mnl[2]
 
-                # Select alpha from correct tensor based on expert_idx
-                alpha_val = alpha_tuple[0][expert_idx - self.b_tensor_l_offsets[0]]
+                # Select alpha from correct tensor based on expert_idx.
+                # Each const_expr branch is resolved at compile time; within
+                # each branch we use if/elif/else so that only the in-bounds
+                # tensor is accessed at runtime (no speculative OOB read).
                 if cutlass.const_expr(self.num_b_tensors == 1):
-                    pass  # Already initialized above
+                    alpha_val = alpha_tuple[0][expert_idx - self.b_tensor_l_offsets[0]]
                 elif cutlass.const_expr(self.num_b_tensors == 2):
-                    if expert_idx >= self.b_tensor_l_offsets[1]:
+                    if expert_idx < self.b_tensor_l_offsets[1]:
+                        alpha_val = alpha_tuple[0][
+                            expert_idx - self.b_tensor_l_offsets[0]
+                        ]
+                    else:
                         alpha_val = alpha_tuple[1][
                             expert_idx - self.b_tensor_l_offsets[1]
                         ]
                 elif cutlass.const_expr(self.num_b_tensors == 3):
-                    if (
-                        expert_idx >= self.b_tensor_l_offsets[1]
-                        and expert_idx < self.b_tensor_l_offsets[2]
-                    ):
+                    if expert_idx < self.b_tensor_l_offsets[1]:
+                        alpha_val = alpha_tuple[0][
+                            expert_idx - self.b_tensor_l_offsets[0]
+                        ]
+                    elif expert_idx < self.b_tensor_l_offsets[2]:
                         alpha_val = alpha_tuple[1][
                             expert_idx - self.b_tensor_l_offsets[1]
                         ]
-                    elif expert_idx >= self.b_tensor_l_offsets[2]:
+                    else:
                         alpha_val = alpha_tuple[2][
                             expert_idx - self.b_tensor_l_offsets[2]
                         ]
                 else:
                     # 4 B tensors
-                    if (
-                        expert_idx >= self.b_tensor_l_offsets[1]
-                        and expert_idx < self.b_tensor_l_offsets[2]
-                    ):
+                    if expert_idx < self.b_tensor_l_offsets[1]:
+                        alpha_val = alpha_tuple[0][
+                            expert_idx - self.b_tensor_l_offsets[0]
+                        ]
+                    elif expert_idx < self.b_tensor_l_offsets[2]:
                         alpha_val = alpha_tuple[1][
                             expert_idx - self.b_tensor_l_offsets[1]
                         ]
-                    elif (
-                        expert_idx >= self.b_tensor_l_offsets[2]
-                        and expert_idx < self.b_tensor_l_offsets[3]
-                    ):
+                    elif expert_idx < self.b_tensor_l_offsets[3]:
                         alpha_val = alpha_tuple[2][
                             expert_idx - self.b_tensor_l_offsets[2]
                         ]
-                    elif expert_idx >= self.b_tensor_l_offsets[3]:
+                    else:
                         alpha_val = alpha_tuple[3][
                             expert_idx - self.b_tensor_l_offsets[3]
                         ]
@@ -3193,7 +3198,8 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
         l_0 = self.b_tensor_l_sizes[0]
         alpha_0 = cute.make_tensor(alpha_ptr_tuple[0], layout=cute.make_layout((l_0,)))
         b_0 = cute.make_tensor(
-            b_ptr_tuple[0], layout=cute.make_ordered_layout((n, k, l_0), order=(1, 0, 2))
+            b_ptr_tuple[0],
+            layout=cute.make_ordered_layout((n, k, l_0), order=(1, 0, 2)),
         )
         b_sf_0 = cute.make_tensor(
             b_sf_ptr_tuple[0],
@@ -3207,9 +3213,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
         if cutlass.const_expr(self.num_b_tensors >= 2):
             l_1 = self.b_tensor_l_sizes[1]
-            alpha_1 = cute.make_tensor(alpha_ptr_tuple[1], layout=cute.make_layout((l_1,)))
+            alpha_1 = cute.make_tensor(
+                alpha_ptr_tuple[1], layout=cute.make_layout((l_1,))
+            )
             b_1 = cute.make_tensor(
-                b_ptr_tuple[1], layout=cute.make_ordered_layout((n, k, l_1), order=(1, 0, 2))
+                b_ptr_tuple[1],
+                layout=cute.make_ordered_layout((n, k, l_1), order=(1, 0, 2)),
             )
             b_sf_1 = cute.make_tensor(
                 b_sf_ptr_tuple[1],
@@ -3223,9 +3232,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
         if cutlass.const_expr(self.num_b_tensors >= 3):
             l_2 = self.b_tensor_l_sizes[2]
-            alpha_2 = cute.make_tensor(alpha_ptr_tuple[2], layout=cute.make_layout((l_2,)))
+            alpha_2 = cute.make_tensor(
+                alpha_ptr_tuple[2], layout=cute.make_layout((l_2,))
+            )
             b_2 = cute.make_tensor(
-                b_ptr_tuple[2], layout=cute.make_ordered_layout((n, k, l_2), order=(1, 0, 2))
+                b_ptr_tuple[2],
+                layout=cute.make_ordered_layout((n, k, l_2), order=(1, 0, 2)),
             )
             b_sf_2 = cute.make_tensor(
                 b_sf_ptr_tuple[2],
@@ -3239,9 +3251,12 @@ class Sm100BlockScaledContiguousGroupedGemmFinalizeFusionKernel:
 
         if cutlass.const_expr(self.num_b_tensors >= 4):
             l_3 = self.b_tensor_l_sizes[3]
-            alpha_3 = cute.make_tensor(alpha_ptr_tuple[3], layout=cute.make_layout((l_3,)))
+            alpha_3 = cute.make_tensor(
+                alpha_ptr_tuple[3], layout=cute.make_layout((l_3,))
+            )
             b_3 = cute.make_tensor(
-                b_ptr_tuple[3], layout=cute.make_ordered_layout((n, k, l_3), order=(1, 0, 2))
+                b_ptr_tuple[3],
+                layout=cute.make_ordered_layout((n, k, l_3), order=(1, 0, 2)),
             )
             b_sf_3 = cute.make_tensor(
                 b_sf_ptr_tuple[3],

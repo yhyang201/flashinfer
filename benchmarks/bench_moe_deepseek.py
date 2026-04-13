@@ -27,6 +27,10 @@ Usage:
     # Disable CUPTI (use CUDA events for timing instead)
     python bench_moe_deepseek.py --no-cupti
 
+    # DWDP (Distributed Weight Data Parallelism) - split weights into multiple tensors
+    python bench_moe_deepseek.py --ep 8 --dwdp                    # 2-way split (default)
+    python bench_moe_deepseek.py --ep 8 --dwdp --num-b-tensors 4  # 4-way split
+
 Metrics:
     - ms: Latency in milliseconds
     - TFLOPS: Computational throughput
@@ -110,6 +114,27 @@ def interleave(x, gs=64):
         .contiguous()
         .view(*x.shape)
     )
+
+
+def split_for_dwdp(tensor, num_b_tensors, num_local_experts, on_last_dim=False):
+    """Split a tensor into num_b_tensors chunks along the expert dimension.
+
+    Args:
+        tensor: Tensor to split.
+        num_b_tensors: Number of chunks.
+        num_local_experts: Total experts in the tensor.
+        on_last_dim: If True, split on the last dimension (for MMA-layout scale
+            factors where num_experts is the last logical dim). If False, split
+            on dim 0 (for weights, alpha).
+    """
+    base = num_local_experts // num_b_tensors
+    remainder = num_local_experts % num_b_tensors
+    sizes = [base + (1 if i < remainder else 0) for i in range(num_b_tensors)]
+    offsets = [sum(sizes[:i]) for i in range(num_b_tensors + 1)]
+    if on_last_dim:
+        return [tensor[..., offsets[i] : offsets[i + 1]] for i in range(num_b_tensors)]
+    else:
+        return [tensor[offsets[i] : offsets[i + 1]] for i in range(num_b_tensors)]
 
 
 def create_inputs(n, dev="cuda", routing_bias_scale=0.01):
@@ -204,12 +229,14 @@ def bench_cute_dsl(
     use_cuda_graph=True,
     use_cupti=True,
     use_wrapper=False,
+    num_b_tensors=1,
 ):
     """Benchmark CuteDSL MoE.
 
     Args:
         use_wrapper: If True, use CuteDslMoEWrapper API (recommended for CUDA graph).
                     If False, use cute_dsl_fused_moe_nvfp4 functional API.
+        num_b_tensors: Number of weight tensor splits for DWDP (1 = single-B).
     """
     from flashinfer.fused_moe import fused_topk_deepseek
     from flashinfer.cute_dsl.utils import convert_sf_to_mma_layout
@@ -257,6 +284,22 @@ def bench_cute_dsl(
         torch.tensor([1.0], device=dev),
     )
 
+    # DWDP: split weights into multiple tensors if requested
+    if num_b_tensors > 1:
+        w1q_arg = split_for_dwdp(w1q, num_b_tensors, num_local_experts)
+        w1s_arg = split_for_dwdp(
+            w1s, num_b_tensors, num_local_experts, on_last_dim=True
+        )
+        w1a_arg = split_for_dwdp(alpha, num_b_tensors, num_local_experts)
+        w2q_arg = split_for_dwdp(w2q, num_b_tensors, num_local_experts)
+        w2s_arg = split_for_dwdp(
+            w2s, num_b_tensors, num_local_experts, on_last_dim=True
+        )
+        w2a_arg = split_for_dwdp(alpha, num_b_tensors, num_local_experts)
+    else:
+        w1q_arg, w1s_arg, w1a_arg = w1q, w1s, alpha
+        w2q_arg, w2s_arg, w2a_arg = w2q, w2s, alpha
+
     # Pre-convert routing bias to float32
     routing_bias_f32 = inputs["routing_bias"].float()
 
@@ -291,13 +334,13 @@ def bench_cute_dsl(
                 x_sf=x_sf,
                 token_selected_experts=topk_indices,
                 token_final_scales=topk_values,
-                w1_weight=w1q,
-                w1_weight_sf=w1s,
-                w1_alpha=alpha,
+                w1_weight=w1q_arg,
+                w1_weight_sf=w1s_arg,
+                w1_alpha=w1a_arg,
                 fc2_input_scale=fc2sc,
-                w2_weight=w2q,
-                w2_weight_sf=w2s,
-                w2_alpha=alpha,
+                w2_weight=w2q_arg,
+                w2_weight_sf=w2s_arg,
+                w2_alpha=w2a_arg,
             )
     else:
         # Use functional API
@@ -319,13 +362,13 @@ def bench_cute_dsl(
                 x_sf=x_sf,
                 token_selected_experts=topk_indices,
                 token_final_scales=topk_values,
-                w1_weight=w1q,
-                w1_weight_sf=w1s,
-                w1_alpha=alpha,
+                w1_weight=w1q_arg,
+                w1_weight_sf=w1s_arg,
+                w1_alpha=w1a_arg,
                 fc2_input_scale=fc2sc,
-                w2_weight=w2q,
-                w2_weight_sf=w2s,
-                w2_alpha=alpha,
+                w2_weight=w2q_arg,
+                w2_weight_sf=w2s_arg,
+                w2_alpha=w2a_arg,
                 num_experts=CFG.num_experts,
                 top_k=CFG.top_k,
                 num_local_experts=num_local_experts,
@@ -830,6 +873,7 @@ def run_benchmark(
     use_cupti=True,
     use_wrapper=True,
     routing_bias_scale=0.01,
+    num_b_tensors=1,
 ):
     """
     Unified benchmark for DeepSeek-V3 MoE backends.
@@ -845,6 +889,7 @@ def run_benchmark(
         use_cupti: Whether to use CUPTI for accurate GPU timing
         use_wrapper: Whether to use CuteDslMoEWrapper API (recommended)
         routing_bias_scale: Scale for random routing bias generation
+        num_b_tensors: Number of weight tensor splits for DWDP (1 = single-B)
 
     Returns:
         List of BenchResult objects
@@ -869,6 +914,7 @@ def run_benchmark(
             use_cuda_graph,
             use_cupti,
             routing_bias_scale,
+            num_b_tensors,
         )
 
     # Run benchmarks
@@ -884,6 +930,7 @@ def run_benchmark(
             use_cupti,
             use_wrapper=use_wrapper,
             routing_bias_scale=routing_bias_scale,
+            num_b_tensors=num_b_tensors,
         )
         results.extend(row)
         if verbose:
@@ -906,11 +953,13 @@ def _benchmark_single(
     use_cupti,
     use_wrapper=True,
     routing_bias_scale=0.01,
+    num_b_tensors=1,
 ):
     """Benchmark all backends for a single token count.
 
     Args:
         use_wrapper: If True, use CuteDslMoEWrapper API for CuteDSL.
+        num_b_tensors: Number of weight tensor splits for DWDP (1 = single-B).
     """
     inputs = create_inputs(n, routing_bias_scale=routing_bias_scale)
     histogram_record = _collect_expert_histogram(inputs, num_local, local_offset)
@@ -926,6 +975,7 @@ def _benchmark_single(
             use_cuda_graph,
             use_cupti,
             use_wrapper=use_wrapper,
+            num_b_tensors=num_b_tensors,
         ),
         "CUTLASS": bench_cutlass(
             inputs, warmup, iters, num_local, local_offset, use_cuda_graph, use_cupti
@@ -955,10 +1005,14 @@ def _print_header(
     use_cuda_graph,
     use_cupti,
     routing_bias_scale,
+    num_b_tensors=1,
 ):
     """Print benchmark header."""
+    dwdp_str = f", DWDP={num_b_tensors}B" if num_b_tensors > 1 else ""
     print("\n" + "=" * 120)
-    print(f"DeepSeek-V3 MoE Benchmark: CuteDSL vs CUTLASS vs TRTLLM (EP={ep_config})")
+    print(
+        f"DeepSeek-V3 MoE Benchmark: CuteDSL vs CUTLASS vs TRTLLM (EP={ep_config}{dwdp_str})"
+    )
     print("=" * 120)
     print(
         f"Model: hidden={CFG.hidden_size}, intermediate={CFG.intermediate_size}, "
@@ -967,6 +1021,11 @@ def _print_header(
     print(
         f"EP Config: {num_local} local experts (simulating {CFG.num_experts // num_local}-way parallelism)"
     )
+    if num_b_tensors > 1:
+        print(
+            f"DWDP: weights split into {num_b_tensors} tensors "
+            f"(simulating distributed weight data parallelism)"
+        )
     print(
         f"CUDA Graph: {'enabled' if use_cuda_graph else 'disabled'}, CUPTI: {'enabled' if use_cupti else 'disabled'}"
     )
@@ -1124,11 +1183,25 @@ def main():
         default=0.01,
         help="Scale for random routing bias. Larger values tend to create expert imbalance.",
     )
+    parser.add_argument(
+        "--dwdp",
+        action="store_true",
+        help="Enable DWDP (Distributed Weight Data Parallelism) multi-B mode for CuteDSL",
+    )
+    parser.add_argument(
+        "--num-b-tensors",
+        type=int,
+        default=2,
+        choices=[2, 3, 4],
+        help="Number of weight tensor splits for DWDP (default: 2, requires --dwdp)",
+    )
     args = parser.parse_args()
 
     if not is_sm100_family():
         print("ERROR: Requires SM100 family GPU (Blackwell: SM100, SM103)")
         return 1
+
+    num_b_tensors = args.num_b_tensors if args.dwdp else 1
 
     # Determine token counts
     if args.num_tokens:
@@ -1141,6 +1214,8 @@ def main():
     print("\nDeepSeek-V3 MoE Performance Benchmark")
     print(f"GPU: {torch.cuda.get_device_name(0)}")
     print(f"CuteDSL API: {'Functional' if args.functional_api else 'Wrapper'}")
+    if num_b_tensors > 1:
+        print(f"DWDP: {num_b_tensors}-way weight split")
 
     run_benchmark(
         token_counts=tokens,
@@ -1153,6 +1228,7 @@ def main():
         use_cupti=not args.no_cupti,
         use_wrapper=not args.functional_api,
         routing_bias_scale=args.routing_bias_scale,
+        num_b_tensors=num_b_tensors,
     )
 
     return 0
